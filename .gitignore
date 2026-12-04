@@ -5,6 +5,7 @@
 .claude/
 .direnv/
 
+result
 /.cache/
 
 /dist/

@@ -2,7 +2,6 @@
 //!
 //! Configuration, session state, and caches use separate standard platform
 //! directories. Clearing a cache does not remove device keys.
-
 use std::path::{Path, PathBuf};
 
 use directories::ProjectDirs;
@@ -18,20 +17,38 @@ pub struct AppDirs {
     pub runtime: PathBuf,
 }
 
+pub const CONFIG_DIR_VAR: &str = "ZAPFAST_CONFIG_DIR";
+pub const STATE_DIR_VAR: &str = "ZAPFAST_STATE_DIR";
+pub const CACHE_DIR_VAR: &str = "ZAPFAST_CACHE_DIR";
+pub const RUNTIME_DIR_VAR: &str = "ZAPFAST_RUNTIME_DIR";
+
 impl AppDirs {
     pub fn discover() -> Self {
-        match Self::of("zapfast") {
-            Some(dirs) => dirs,
-            None => {
-                let fallback = std::env::current_dir().unwrap_or_default();
-                Self {
-                    config: fallback.join("zapfast-config"),
-                    state: fallback.join("zapfast-state"),
-                    cache: fallback.join("zapfast-cache"),
-                    runtime: fallback.join("zapfast-run"),
-                }
+        let mut dirs = Self::of("zapfast").unwrap_or_else(|| {
+            let fallback = std::env::current_dir().unwrap_or_default();
+            Self {
+                config: fallback.join("zapfast-config"),
+                state: fallback.join("zapfast-state"),
+                cache: fallback.join("zapfast-cache"),
+                runtime: fallback.join("zapfast-run"),
+            }
+        });
+
+        for (variable, dir) in [
+            (CONFIG_DIR_VAR, &mut dirs.config),
+            (STATE_DIR_VAR, &mut dirs.state),
+            (CACHE_DIR_VAR, &mut dirs.cache),
+            (RUNTIME_DIR_VAR, &mut dirs.runtime),
+        ] {
+            if let Some(path) = std::env::var_os(variable)
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+            {
+                *dir = path;
             }
         }
+
+        dirs
     }
 
     /// Standard platform directories for the app.
@@ -430,6 +447,144 @@ fn adopt_directory(from: &Path, to: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsString;
+
+    struct EnvGuard(Vec<(&'static str, Option<OsString>)>);
+
+    impl EnvGuard {
+        fn apply(pairs: &[(&'static str, Option<&str>)]) -> Self {
+            let saved = DIR_VARS.iter().map(|v| (*v, std::env::var_os(v))).collect();
+            for (var, val) in pairs {
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(var, v),
+                        None => std::env::remove_var(var),
+                    }
+                }
+            }
+            Self(saved)
+        }
+
+        /// Clears all four variables.
+        fn clear() -> Self {
+            Self::apply(&DIR_VARS.iter().map(|v| (*v, None)).collect::<Vec<_>>())
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (var, val) in &self.0 {
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(var, v),
+                        None => std::env::remove_var(var),
+                    }
+                }
+            }
+        }
+    }
+
+    fn fields(dirs: &AppDirs) -> [&Path; 4] {
+        [&dirs.config, &dirs.state, &dirs.cache, &dirs.runtime]
+    }
+
+    const DIR_VARS: [&str; 4] = [
+        CONFIG_DIR_VAR,
+        STATE_DIR_VAR,
+        CACHE_DIR_VAR,
+        RUNTIME_DIR_VAR,
+    ];
+
+    #[test]
+    fn each_variable_relocates_only_its_own_directory() {
+        let target = root("env-single");
+
+        let _outer = EnvGuard::clear();
+        let defaults = AppDirs::discover();
+
+        for (index, variable) in DIR_VARS.into_iter().enumerate() {
+            let _inner = EnvGuard::apply(&[(variable, Some(target.to_str().unwrap()))]);
+            let dirs = AppDirs::discover();
+            for (position, (got, default)) in
+                fields(&dirs).into_iter().zip(fields(&defaults)).enumerate()
+            {
+                let expected = if position == index {
+                    target.as_path()
+                } else {
+                    default
+                };
+                assert_eq!(got, expected, "{variable} at position {position}");
+            }
+        }
+        std::fs::remove_dir_all(target).unwrap();
+    }
+
+    #[test]
+    fn empty_and_relative_values_are_ignored() {
+        let _outer = EnvGuard::clear();
+        let defaults = AppDirs::discover();
+
+        for value in ["", "relative/path", "./here", "~/zapfast"] {
+            let _inner = EnvGuard::apply(
+                &DIR_VARS
+                    .iter()
+                    .map(|v| (*v, Some(value)))
+                    .collect::<Vec<_>>(),
+            );
+            let dirs = AppDirs::discover();
+            assert_eq!(fields(&dirs), fields(&defaults), "value {value:?}");
+        }
+    }
+
+    #[test]
+    fn derived_paths_follow_the_overrides() {
+        let root = root("env-derived");
+        let _guard = EnvGuard::apply(&[
+            (CONFIG_DIR_VAR, Some(root.join("c").to_str().unwrap())),
+            (STATE_DIR_VAR, Some(root.join("s").to_str().unwrap())),
+            (CACHE_DIR_VAR, Some(root.join("k").to_str().unwrap())),
+        ]);
+
+        let dirs = AppDirs::discover();
+        assert_eq!(dirs.settings_file(), root.join("c/settings.json"));
+        assert_eq!(dirs.accounts_file(), root.join("c/accounts.json"));
+        let account = dirs.account(&AccountId::first());
+        assert_eq!(account.session_db(), root.join("s/accounts/1/session.db"));
+        assert_eq!(account.media_cache_dir(), root.join("k/accounts/1/media"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn overridden_directories_are_created_privately_with_their_parents() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = root("env-ensure");
+        let _guard = EnvGuard::apply(&[
+            (
+                CONFIG_DIR_VAR,
+                Some(root.join("a/b/config").to_str().unwrap()),
+            ),
+            (
+                STATE_DIR_VAR,
+                Some(root.join("a/b/state").to_str().unwrap()),
+            ),
+            (
+                CACHE_DIR_VAR,
+                Some(root.join("a/b/cache").to_str().unwrap()),
+            ),
+        ]);
+
+        let dirs = AppDirs::discover();
+        dirs.ensure().unwrap();
+        for path in [&dirs.config, &dirs.state, &dirs.cache] {
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn root(name: &str) -> PathBuf {
         let root =

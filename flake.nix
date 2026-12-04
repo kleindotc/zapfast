@@ -229,6 +229,8 @@
         }
       );
 
+      nixosModules.default = import ./nix/nixos-module.nix self;
+
       homeManagerModules = {
         default = self.homeManagerModules.zapfast;
         zapfast = import ./nix/home-manager.nix self;
